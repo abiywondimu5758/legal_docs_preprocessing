@@ -1,0 +1,12 @@
+# Step 1: PDF text extraction (at least one required)
+pdfplumber>=0.10.0
+PyMuPDF>=1.23.0
+
+# Required for OCR-only mode (legacy Amharic PDFs without ToUnicode)
+pytesseract>=0.3.10
+Pillow>=9.0.0
+# Also install Tesseract and Amharic data: https://github.com/tesseract-ocr/tessdata (amh.traineddata)
+
+# Optional: for --ocr-engine dots (Dots.OCR Hugging Face model)
+# pip install torch transformers accelerate
+# Model: prithivMLmods/Dots.OCR-Latest-BF16

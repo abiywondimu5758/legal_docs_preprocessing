@@ -1,0 +1,24 @@
+## Track only Dataset/
+/*
+!.gitignore
+!Dataset/
+!Dataset/**
+
+## Explicitly ignore these top-level folders (redundant with /*, but intentional)
+/__pycache__/
+/DocxConverter/
+/geez-lib/
+/legacy font converter/
+
+## Ignore within Dataset/
+/Dataset/Cassation Bench Decision Volumes/
+/Dataset/extracted/
+/Dataset/tables/
+/Dataset/venv/
+/Dataset/Cassation Bench Decision Volumes-20260128T110649Z-3-001.zip
+
+## Common Python / OS noise
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store
+**/.ipynb_checkpoints/
