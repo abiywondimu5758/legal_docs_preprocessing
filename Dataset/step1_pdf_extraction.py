@@ -174,23 +174,116 @@ def _get_pdf_fonts_and_encodings(pdf_path: Path) -> Dict:
 COLUMN_SPLIT_RATIO = 0.5
 
 
+def _is_two_column_page_pdfplumber(page, center_ratio_threshold: float = 0.08) -> bool:
+    """
+    Heuristic detection of 1-column vs 2-column layout for a pdfplumber page.
+    We count how many characters fall inside a vertical strip around the page center.
+    If very few characters are in that strip, we assume a 2-column layout with a gutter.
+    """
+    try:
+        chars = getattr(page, "chars", None)
+    except Exception:
+        chars = None
+
+    if not chars:
+        # If we cannot inspect characters, fall back to previous behavior (treat as 2 columns).
+        return True
+
+    w = getattr(page, "width", None)
+    if not w or w <= 0:
+        return True
+
+    mid_lo = w * 0.45
+    mid_hi = w * 0.55
+
+    total_chars = 0
+    center_chars = 0
+
+    for ch in chars:
+        x0 = ch.get("x0")
+        x1 = ch.get("x1")
+        if x0 is None or x1 is None:
+            continue
+        cx = 0.5 * (x0 + x1)
+        total_chars += 1
+        if mid_lo <= cx <= mid_hi:
+            center_chars += 1
+
+    if total_chars == 0:
+        return True
+
+    center_ratio = center_chars / total_chars
+    return center_ratio < center_ratio_threshold
+
+
+def _is_two_column_page_pymupdf(page, center_ratio_threshold: float = 0.08) -> bool:
+    """
+    Heuristic detection of 1-column vs 2-column layout for a PyMuPDF page.
+    Uses words' bounding boxes and checks how many fall in a center strip.
+    """
+    try:
+        words = page.get_text("words")
+    except Exception:
+        words = None
+
+    if not words:
+        return True
+
+    rect = page.rect
+    w = rect.width
+    if not w or w <= 0:
+        return True
+
+    mid_lo = w * 0.45
+    mid_hi = w * 0.55
+
+    total_words = 0
+    center_words = 0
+
+    for wtuple in words:
+        if len(wtuple) < 4:
+            continue
+        x0, _, x1, _ = wtuple[0], wtuple[1], wtuple[2], wtuple[3]
+        cx = 0.5 * (x0 + x1)
+        total_words += 1
+        if mid_lo <= cx <= mid_hi:
+            center_words += 1
+
+    if total_words == 0:
+        return True
+
+    center_ratio = center_words / total_words
+    return center_ratio < center_ratio_threshold
+
+
 def _extract_page_column_aware_pdfplumber(page) -> str:
-    """Extract page text in reading order: left column then right column."""
+    """
+    Extract page text in reading order.
+    - If the page looks 2-column: extract left column then right column.
+    - If it looks 1-column: extract the full page without splitting.
+    """
     w = getattr(page, "width", 792)
     h = getattr(page, "height", 612)
     mid = w * COLUMN_SPLIT_RATIO
     try:
-        left = page.crop((0, 0, mid, h))
-        right = page.crop((mid, 0, w, h))
-        l_text = left.extract_text() or ""
-        r_text = right.extract_text() or ""
-        return (l_text.strip() + "\n\n" + r_text.strip()).strip()
+        if _is_two_column_page_pdfplumber(page):
+            left = page.crop((0, 0, mid, h))
+            right = page.crop((mid, 0, w, h))
+            l_text = left.extract_text() or ""
+            r_text = right.extract_text() or ""
+            return (l_text.strip() + "\n\n" + r_text.strip()).strip()
+        # One-column page: just use full-page extraction.
+        return (page.extract_text() or "").strip()
     except Exception:
         return page.extract_text() or ""
 
 
 def _extract_page_column_aware_pymupdf(page) -> str:
-    """Extract page text in reading order: left column then right column."""
+    """
+    Extract page text in reading order.
+    - If the page looks 2-column: extract left column then right column.
+    - If it looks 1-column: extract the full page without splitting.
+    """
     try:
         import fitz
     except ImportError:
@@ -199,11 +292,14 @@ def _extract_page_column_aware_pymupdf(page) -> str:
     w, h = rect.width, rect.height
     mid = w * COLUMN_SPLIT_RATIO
     try:
-        left_rect = fitz.Rect(0, 0, mid, h)
-        right_rect = fitz.Rect(mid, 0, w, h)
-        l_text = page.get_text(clip=left_rect)
-        r_text = page.get_text(clip=right_rect)
-        return (l_text.strip() + "\n\n" + r_text.strip()).strip()
+        if _is_two_column_page_pymupdf(page):
+            left_rect = fitz.Rect(0, 0, mid, h)
+            right_rect = fitz.Rect(mid, 0, w, h)
+            l_text = page.get_text(clip=left_rect)
+            r_text = page.get_text(clip=right_rect)
+            return (l_text.strip() + "\n\n" + r_text.strip()).strip()
+        # One-column page: just use full-page extraction.
+        return page.get_text().strip()
     except Exception:
         return page.get_text()
 
@@ -503,25 +599,47 @@ def process_pdf(
 
 if __name__ == "__main__":
     import sys
-    
-    if len(sys.argv) < 2:
-        print("Usage: python step1_pdf_extraction.py <pdf_path> [output_dir]")
-        print("\nExample:")
-        print("  python step1_pdf_extraction.py 'Cassation Bench Decision Volumes/volume 4.pdf' extracted")
-        sys.exit(1)
-    
-    pdf_file = sys.argv[1]
-    output_directory = sys.argv[2] if len(sys.argv) > 2 else None
-    
-    try:
-        result = process_pdf(
-            pdf_file,
-            output_directory,
-        )
-        print("\nExtraction successful!")
-        print(f"Total pages: {result['total_pages']}")
-        print(f"Total characters: {result['extraction_metadata']['total_characters']}")
-        print(f"Cases: {len(result.get('cases', []))}")
-    except Exception as e:
-        logger.error(f"Failed to process PDF: {str(e)}")
-        sys.exit(1)
+
+    # If arguments are provided, keep the original single-file behavior for flexibility.
+    if len(sys.argv) >= 2:
+        pdf_file = sys.argv[1]
+        output_directory = sys.argv[2] if len(sys.argv) > 2 else None
+
+        try:
+            result = process_pdf(
+                pdf_file,
+                output_directory,
+            )
+            print("\nExtraction successful!")
+            print(f"Total pages: {result['total_pages']}")
+            print(f"Total characters: {result['extraction_metadata']['total_characters']}")
+            print(f"Cases: {len(result.get('cases', []))}")
+        except Exception as e:
+            logger.error(f"Failed to process PDF: {str(e)}")
+            sys.exit(1)
+    else:
+        # Batch mode: automatically process all PDFs in the Cassation Bench Decision Volumes folder
+        base_dir = Path(__file__).resolve().parent
+        volumes_dir = base_dir / "Cassation Bench Decision Volumes"
+        extracted_dir = base_dir / "extracted"
+        extracted_dir.mkdir(parents=True, exist_ok=True)
+
+        if not volumes_dir.exists():
+            logger.error(f"Volumes directory not found: {volumes_dir}")
+            sys.exit(1)
+
+        pdf_files = sorted(volumes_dir.glob("*.pdf"))
+        if not pdf_files:
+            logger.error(f"No PDF files found in {volumes_dir}")
+            sys.exit(1)
+
+        logger.info(f"Found {len(pdf_files)} PDF(s) in {volumes_dir}")
+
+        for pdf_file in pdf_files:
+            logger.info(f"Processing PDF: {pdf_file.name}")
+            try:
+                process_pdf(str(pdf_file), str(extracted_dir))
+            except Exception as e:
+                logger.error(f"Failed to process {pdf_file.name}: {e}")
+
+        print(f"\nFinished extracting all PDFs into: {extracted_dir}")

@@ -69,7 +69,39 @@ def _split_heading_content(line: str) -> str:
     return ""
 
 
-CLOSING_PHRASE = "መዝገቡ ተዘግቷል፡፡ ወደ መ/ቤት ይመለስ፡፡"
+# Pre–case-number prefix: የሰ/መ/ቁ/, የሰበር መ/ቁ., የሠ/ መ/ ቁ., etc.
+CASE_NUMBER_PREFIX_PATTERN = re.compile(
+    r"የ?"  # optional የ
+    r"(?:\s*(?:ሰበር|ሠበር)\s*)?"  # optional ሰበር or ሠበር
+    r"(?:መ/ቁ|ሰ/\s*መ/\s*ቁ|ሠ/\s*መ/\s*ቁ)"  # core: መ/ቁ or ሰ/መ/ቁ or ሠ/መ/ቁ (spaces allowed)
+    r"[.\s/]*",  # optional trailing . / space
+    re.UNICODE,
+)
+
+
+def _normalize_case_number(header_line: str) -> str:
+    """Strip common Amharic prefixes so only the case number remains."""
+    tail = CASE_NUMBER_PREFIX_PATTERN.sub("", header_line)
+    # Trim any leading delimiters and whitespace that might remain.
+    tail = re.sub(r"^[፡:.\s/]+", "", tail)
+    return tail.strip()
+
+
+# End-of-case: (1) record closed/return OR (2) unreadable N judges' signature.
+# Matches variants: መዝገቡ ተዘግቷል...ይመለስ, መዝገብ ይመለስ, የማይነበብ የ(አንድ|ሁለት|...) ዳኞች ፊርማ አለበት, etc.
+CLOSING_PATTERN = re.compile(
+    r"(?:"
+    r"(?:"
+    r"መዝገቡ?\s*(?:ተዘግቷል|ያለቀለት\s*ስለሆነ|ስለተወሰነ\s*ከከፍተኛ[\s\S]*?)?"
+    r"(?:\s*ወደ\s*(?:መ/ቤት|መዝገብ\s*ቤት))?\s*ይመለስ"
+    r"|መዝገብ\s*ይመለስ"
+    r"|መዝገቡ\s*ተዘግቷል"
+    r")[\s፡።]*"
+    r"|"
+    r"የማ(?:ይ|ን)ነበብ\s*የ(?:አንድ|ሁለት|ሶስት|ሦሥት|ሦስት|ሶሥት|አራት|አምስት|ስድስት|ሰባት|ስምንት|ዘጠኝ|አስር)\s*ዳኞች\s*ፊርማ\s*አለበት"
+    r")",
+    re.UNICODE,
+)
 
 
 def _is_page_marker(line: str) -> bool:
@@ -90,7 +122,7 @@ def _clean_text_lines(lines: Iterable[str]) -> str:
 
 
 def _contains_closing_phrase(text: str) -> bool:
-    return "መዝገቡ ተዘግቷል" in text
+    return CLOSING_PATTERN.search(text) is not None
 
 
 def _is_case_header_candidate(line: str) -> bool:
@@ -194,12 +226,13 @@ def _extract_case_blocks(raw_entries: List[Dict[str, object]]) -> List[str]:
         if _contains_closing_phrase(stripped):
             merged = stripped
             lookahead = idx
-            while "ይመለስ" not in merged and lookahead + 1 < total:
+            # Stop when we have a complete closing: "ይመለስ" (family 1) or "ፊርማ አለበት" (family 2)
+            while "ይመለስ" not in merged and "ፊርማ አለበት" not in merged and lookahead + 1 < total:
                 lookahead += 1
                 follower = lines[lookahead].rstrip()
                 current.append(follower)
                 merged += " " + follower.strip()
-                if follower.strip() and "ይመለስ" in follower:
+                if follower.strip() and ("ይመለስ" in follower or "ፊርማ አለበት" in follower):
                     break
             idx = lookahead
 
@@ -240,7 +273,8 @@ def parse_case_text(raw_text: str) -> ParsedCase:
         lines = lines[header_idx:]
 
     # Case number and decision date.
-    case_number = lines[0]
+    raw_header = lines[0]
+    case_number = _normalize_case_number(raw_header)
     date_line_idx = 1
     while date_line_idx < len(lines) and (
         not lines[date_line_idx] or _is_page_marker(lines[date_line_idx])
@@ -321,7 +355,7 @@ def parse_case_text(raw_text: str) -> ParsedCase:
             continue
 
         values, line_idx = _collect_value_lines(
-            lines, line_idx, decision_idx, case_number
+            lines, line_idx, decision_idx, raw_header
         )
         expanded = _expand_list(values)
 
@@ -364,7 +398,7 @@ def parse_case_text(raw_text: str) -> ParsedCase:
     idx = decision_idx + 1
     while idx < verdict_idx:
         candidate = lines[idx]
-        if candidate == case_number or _contains_closing_phrase(candidate):
+        if candidate == raw_header or _contains_closing_phrase(candidate):
             break
         decision_lines.append(candidate)
         idx += 1
@@ -375,7 +409,7 @@ def parse_case_text(raw_text: str) -> ParsedCase:
     idx = verdict_idx + 1 if verdict_idx is not None else decision_idx + 1
     while idx < final_decision_idx:
         candidate = lines[idx]
-        if candidate == case_number or _contains_closing_phrase(candidate):
+        if candidate == raw_header or _contains_closing_phrase(candidate):
             break
         verdict_lines.append(candidate)
         idx += 1
@@ -386,7 +420,7 @@ def parse_case_text(raw_text: str) -> ParsedCase:
     idx = final_decision_idx + 1 if final_decision_idx < len(lines) else len(lines)
     while idx < closing_idx:
         candidate = lines[idx]
-        if candidate == case_number or _contains_closing_phrase(candidate):
+        if candidate == raw_header or _contains_closing_phrase(candidate):
             break
         final_lines.append(candidate)
         idx += 1
@@ -426,6 +460,57 @@ def dump_cleaned_cases(
         json.dump(output, handle, ensure_ascii=False, indent=2)
 
 
+def _merge_cases(existing: ParsedCase, new: ParsedCase) -> ParsedCase:
+    """
+    Merge two ParsedCase objects that share the same normalized case_number.
+
+    Semantics:
+    - If the existing case has no verdict but the new one has ፍርድ (verdict),
+      we treat the new case as the final, more complete version:
+        * Overwrite date, judges, petitioners, respondents, case_type with the new ones.
+        * Move the existing final_decision into decision.
+        * Take the new case's final_decision (or decision) as the new final_decision.
+        * Set verdict from the new case.
+        * Keep the existing case text unless the new one is non-empty and the existing is empty.
+    - Otherwise, keep the existing case unchanged.
+    """
+    # Only apply the upgrade logic when we go from "no verdict" to "has verdict".
+    if not existing.verdict and new.verdict:
+        # Metadata: latest wins.
+        date = new.date or existing.date
+        judges = new.judges or existing.judges
+        petitioners = new.petitioners or existing.petitioners
+        respondents = new.respondents or existing.respondents
+        case_type = new.case_type or existing.case_type
+
+        # Case description: prefer existing if present, otherwise use new.
+        case_text = existing.case or new.case
+
+        # Move the first final_decision down into decision.
+        # If existing.final_decision is empty, fall back to existing.decision.
+        decision_text = existing.final_decision or existing.decision
+
+        # New final decision prefers the new final_decision, then new decision,
+        # and finally falls back to the previous final_decision if everything else is empty.
+        new_final = new.final_decision or new.decision or existing.final_decision
+
+        return ParsedCase(
+            case_number=existing.case_number,
+            date=date,
+            judges=judges,
+            petitioners=petitioners,
+            respondents=respondents,
+            case_type=case_type,
+            case=case_text,
+            decision=decision_text or "",
+            verdict=new.verdict,
+            final_decision=new_final or "",
+        )
+
+    # Default: keep the first-seen case unchanged.
+    return existing
+
+
 def process_file(input_path: Path, output_path: Path) -> None:
     data = load_extracted_cases(input_path)
     raw_cases = data.get("cases")
@@ -433,30 +518,113 @@ def process_file(input_path: Path, output_path: Path) -> None:
         raise ValueError("Input JSON is missing the 'cases' array.")
 
     case_blocks = _extract_case_blocks(raw_cases)
-    parsed_cases: List[ParsedCase] = []
+
+    cases_by_number: Dict[str, ParsedCase] = {}
     skipped = 0
+
     for block in case_blocks:
         try:
-            parsed_cases.append(parse_case_text(block))
+            parsed = parse_case_text(block)
         except ValueError:
             skipped += 1
             continue
 
+        key = parsed.case_number
+        if key in cases_by_number:
+            cases_by_number[key] = _merge_cases(cases_by_number[key], parsed)
+        else:
+            cases_by_number[key] = parsed
+
+    parsed_cases = list(cases_by_number.values())
+
     dump_cleaned_cases(parsed_cases, data, output_path)
-    print(f"Processed {len(parsed_cases)} cases (skipped {skipped}) → {output_path}")
+    print(
+        f"Processed {len(parsed_cases)} unique case numbers (skipped {skipped}) → {output_path}"
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clean Cassation Bench decision cases.")
-    parser.add_argument("--input", required=True, type=Path, help="Path to extracted JSON file.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Clean Cassation Bench decision cases.\n\n"
+            "If no arguments are provided, this script will:\n"
+            "  1) Look under the 'extracted' folder for JSON files\n"
+            "     (produced by step1_pdf_extraction.py).\n"
+            "  2) Aggregate all cases into a single cleaned JSON written into the\n"
+            "     'volume_cases' folder under Dataset.\n"
+        )
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help="Path to a single extracted JSON file (overrides batch mode).",
+    )
     parser.add_argument(
         "--output",
-        required=True,
         type=Path,
-        help="Destination path for cleaned JSON output.",
+        help="Destination path for cleaned JSON output (required if --input is used).",
     )
     args = parser.parse_args()
-    process_file(args.input, args.output)
+
+    # If an explicit input is provided, behave as before for single-file processing.
+    if args.input is not None:
+        if args.output is None:
+            parser.error("--output is required when --input is provided.")
+        process_file(args.input, args.output)
+        return
+
+    # Batch mode: automatically process all extracted JSON files in Dataset/extracted.
+    base_dir = Path(__file__).resolve().parent
+    extracted_dir = base_dir / "extracted"
+    output_dir = base_dir / "volume_cases"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not extracted_dir.exists():
+        raise SystemExit(f"Extracted directory not found: {extracted_dir}")
+
+    extracted_files = sorted(extracted_dir.glob("*.json"))
+    if not extracted_files:
+        raise SystemExit(f"No extracted JSON files found in {extracted_dir}")
+
+    # Aggregate all cases across all extracted JSONs into a single output file.
+    all_cases_by_number: Dict[str, ParsedCase] = {}
+    total_skipped = 0
+    first_meta: Dict[str, object] = {}
+
+    for input_path in extracted_files:
+        data = load_extracted_cases(input_path)
+        raw_cases = data.get("cases")
+        if not isinstance(raw_cases, list):
+            print(f"Skipping {input_path} because it has no 'cases' array.")
+            continue
+
+        if not first_meta:
+            first_meta = data
+
+        case_blocks = _extract_case_blocks(raw_cases)
+
+        for block in case_blocks:
+            try:
+                parsed = parse_case_text(block)
+            except ValueError:
+                total_skipped += 1
+                continue
+
+            key = parsed.case_number
+            if key in all_cases_by_number:
+                all_cases_by_number[key] = _merge_cases(all_cases_by_number[key], parsed)
+            else:
+                all_cases_by_number[key] = parsed
+
+    aggregated_cases = list(all_cases_by_number.values())
+
+    output_path = output_dir / "all_cases_cleaned.json"
+    dump_cleaned_cases(aggregated_cases, first_meta or {}, output_path)
+
+    print(
+        f"Processed {len(aggregated_cases)} unique case numbers "
+        f"(skipped {total_skipped}) → {output_path}"
+    )
 
 
 if __name__ == "__main__":
